@@ -96,17 +96,46 @@ enum ClaudeDesktopCredentialsParser {
         let expiresAt: Double
     }
 
-    static func credentials(from data: Data, accountUUID: String) throws -> ClaudeOAuthCredentials {
+    private static let desktopClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+    private static let resourceMarker = ":https://api.anthropic.com:"
+    private static let generalScopes: Set<String> = ["user:inference", "user:file_upload", "user:profile"]
+    private static let requiredScopes: Set<String> = ["user:inference", "user:profile"]
+
+    /// Newer Desktop builds may cache only tokens with extra scopes (such as `user:sessions:claude_code`),
+    /// so any Desktop token that can read the profile qualifies. A live token wins over an expired one,
+    /// then the general-scope token, then the one that expires last.
+    static func credentials(from data: Data, accountUUID: String, now: Date = Date()) throws -> ClaudeOAuthCredentials {
         let entries = try JSONDecoder().decode([String: Entry?].self, from: data)
-        let prefix = "acct:\(accountUUID)|9d1c250a-e61b-44d9-88ed-5944d1962f5e:"
-        let suffix = ":https://api.anthropic.com:user:inference user:file_upload user:profile"
-        guard let entry = entries.first(where: { $0.key.hasPrefix(prefix) && $0.key.hasSuffix(suffix) })?.value,
-              !entry.token.isEmpty else {
+        let prefix = "acct:\(accountUUID)|\(desktopClientID):"
+
+        let candidates = entries.compactMap { key, entry -> (credentials: ClaudeOAuthCredentials, isGeneral: Bool)? in
+            guard key.hasPrefix(prefix),
+                  let entry,
+                  !entry.token.isEmpty,
+                  let markerRange = key.range(of: resourceMarker) else {
+                return nil
+            }
+            let scopes = Set(key[markerRange.upperBound...].split(separator: " ").map(String.init))
+            guard requiredScopes.isSubset(of: scopes) else {
+                return nil
+            }
+            let credentials = ClaudeOAuthCredentials(
+                accessToken: entry.token,
+                expiresAt: Date(timeIntervalSince1970: entry.expiresAt / 1000)
+            )
+            return (credentials, scopes == generalScopes)
+        }
+
+        let best = candidates.max { lhs, rhs in
+            let lhsLive = !lhs.credentials.isExpired(at: now)
+            let rhsLive = !rhs.credentials.isExpired(at: now)
+            if lhsLive != rhsLive { return rhsLive }
+            if lhs.isGeneral != rhs.isGeneral { return rhs.isGeneral }
+            return (lhs.credentials.expiresAt ?? .distantPast) < (rhs.credentials.expiresAt ?? .distantPast)
+        }
+        guard let best else {
             throw ClaudeUsageError.credentialsNotFound
         }
-        return ClaudeOAuthCredentials(
-            accessToken: entry.token,
-            expiresAt: Date(timeIntervalSince1970: entry.expiresAt / 1000)
-        )
+        return best.credentials
     }
 }
