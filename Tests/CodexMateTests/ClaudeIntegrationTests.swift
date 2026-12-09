@@ -64,6 +64,44 @@ final class ClaudeUsageParserTests: XCTestCase {
         }
     }
 
+    func testFallsBackToDesktopTokenWithExtraScopesWhenGeneralScopeIsMissing() throws {
+        let data = Data(
+            #"{"acct:current|a473d7bb-17ac-43a7-abc0-a1343d7c2805:org:https://api.anthropic.com:user:profile":{"token":"other-client","expiresAt":1800000000000},"acct:current|9d1c250a-e61b-44d9-88ed-5944d1962f5e:org:https://api.anthropic.com:user:inference user:file_upload user:profile user:sessions:claude_code":{"token":"code-token","expiresAt":1800000000000}}"#.utf8
+        )
+
+        let credentials = try ClaudeDesktopCredentialsParser.credentials(
+            from: data,
+            accountUUID: "current",
+            now: Date(timeIntervalSince1970: 1_799_000_000)
+        )
+
+        XCTAssertEqual(credentials.accessToken, "code-token")
+    }
+
+    func testPrefersLiveDesktopTokenOverExpiredGeneralScopeToken() throws {
+        let data = Data(
+            #"{"acct:current|9d1c250a-e61b-44d9-88ed-5944d1962f5e:org:https://api.anthropic.com:user:inference user:file_upload user:profile":{"token":"expired-general","expiresAt":1700000000000},"acct:current|9d1c250a-e61b-44d9-88ed-5944d1962f5e:org:https://api.anthropic.com:user:inference user:file_upload user:profile user:sessions:claude_code":{"token":"live-code","expiresAt":1800000000000}}"#.utf8
+        )
+
+        let credentials = try ClaudeDesktopCredentialsParser.credentials(
+            from: data,
+            accountUUID: "current",
+            now: Date(timeIntervalSince1970: 1_799_000_000)
+        )
+
+        XCTAssertEqual(credentials.accessToken, "live-code")
+    }
+
+    func testIgnoresDesktopTokensWithoutProfileScope() {
+        let data = Data(
+            #"{"acct:current|9d1c250a-e61b-44d9-88ed-5944d1962f5e:org:https://api.anthropic.com:user:inference":{"token":"inference-only","expiresAt":1800000000000}}"#.utf8
+        )
+
+        XCTAssertThrowsError(try ClaudeDesktopCredentialsParser.credentials(from: data, accountUUID: "current")) {
+            XCTAssertEqual($0 as? ClaudeUsageError, .credentialsNotFound)
+        }
+    }
+
     func testDecryptsElectronSafeStorageFixture() throws {
         let encrypted = try XCTUnwrap(Data(base64Encoded: "djEwy8O2MWE5YNK/z6YhTAbEMIu1aGGAHJOA3RReZZKitY8="))
 
