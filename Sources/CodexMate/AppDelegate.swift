@@ -146,6 +146,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let runningIndicatorImage = AppDelegate.makeTextIndicatorImage("⏳")
     private let waitingForUserIndicatorImage = AppDelegate.makeTextIndicatorImage("💬")
     private let failedIndicatorImage = AppDelegate.makeTextIndicatorImage("⚠️")
+    private let followUpDecisionIndicatorImage = AppDelegate.makeTextIndicatorImage(
+        MenubarStatusPresentation.threadIndicatorText(for: .followUpDecision) ?? ""
+    )
     private let hoverTooltipController = ThreadHoverTooltipController()
     private let defaults = UserDefaults.standard
     private let weeklyUsageService = WeeklyUsageService()
@@ -1528,6 +1531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isWatched: false
         )
         row.lastTerminalActivityAt = session.finishedAt
+        row.hasFollowUpDecision = session.hasFollowUpDecision
         return row
     }
 
@@ -1557,7 +1561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Ignores timestamps so an open menu is not rebuilt on every transcript write.
     static func claudeRowsDisplaySignature(_ rows: [AppStateStore.ThreadRow]) -> [String] {
         rows.map { row in
-            [row.id, "\(row.displayStatus)", row.displayTitle, row.cwd, row.preview]
+            [row.id, "\(row.displayStatus)", "\(row.hasFollowUpDecision)", row.displayTitle, row.cwd, row.preview]
                 .joined(separator: "\u{1F}")
         }
     }
@@ -2269,6 +2273,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return MenubarStatusPresentation.threadIndicatorText(for: .failed)
         }
 
+        if indicatorImage === followUpDecisionIndicatorImage {
+            return MenubarStatusPresentation.threadIndicatorText(for: .followUpDecision)
+        }
+
         return nil
     }
 
@@ -2290,6 +2298,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return waitingForUserIndicatorImage
         case .failed:
             return failedIndicatorImage
+        case .followUpDecision:
+            return followUpDecisionIndicatorImage
         case nil:
             return nil
         }

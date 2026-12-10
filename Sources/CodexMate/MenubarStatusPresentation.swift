@@ -21,6 +21,8 @@ struct MenubarStatusPresentation {
         case running
         case waitingForUser
         case failed
+        /// A finished Claude turn whose next-step card still offers choices.
+        case followUpDecision
     }
 
     enum StatusDotTone: Equatable {
@@ -48,6 +50,7 @@ struct MenubarStatusPresentation {
             enum Kind: Equatable {
                 case approval
                 case error
+                case followUpDecision
             }
 
             let kind: Kind
@@ -189,6 +192,15 @@ struct MenubarStatusPresentation {
             )
         }
 
+        if thread.hasFollowUpDecision, thread.presentationStatus == .idle {
+            details.append(
+                ThreadTooltipContent.Detail(
+                    kind: .followUpDecision,
+                    text: strings.text("tooltip.detail.followUpDecision", language: language)
+                )
+            )
+        }
+
         if case let .failed(message?) = thread.displayStatus,
            let message = normalizedLine(message) {
             details.append(
@@ -234,6 +246,9 @@ struct MenubarStatusPresentation {
         case .failed:
             return .failed
         case .idle, .notLoaded:
+            if thread.hasFollowUpDecision {
+                return .followUpDecision
+            }
             return hasUnreadContent ? .unread : nil
         }
     }
@@ -249,6 +264,8 @@ struct MenubarStatusPresentation {
             return "💬"
         case .failed:
             return "⚠️"
+        case .followUpDecision:
+            return "↪️"
         case nil:
             return nil
         }

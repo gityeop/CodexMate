@@ -173,6 +173,9 @@ struct AppStateStore {
         var activeTurnID: String?
         var lastTerminalActivityAt: Date?
         var hasInferredTerminalActivity = false
+        /// A finished Claude Desktop turn left a next-step card with choices open.
+        /// Shown in the menu only; it never changes the status, notifications, or menu bar icon.
+        var hasFollowUpDecision = false
 
         var hasActiveTurn: Bool {
             activeTurnID != nil

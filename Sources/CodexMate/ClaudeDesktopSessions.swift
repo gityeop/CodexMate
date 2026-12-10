@@ -4,11 +4,15 @@ import Foundation
 /// `cliSessionID`. The files are Claude Desktop's own state, so every field is optional.
 struct ClaudeDesktopSessionRecord: Equatable, Sendable {
     let cliSessionID: String
+    /// Desktop's own id (`local_…`), which keys its renderer state.
+    var sessionID: String? = nil
     var title: String?
     var cwd: String?
     var isArchived = false
     var lastActivityAt: Date?
     var lastFocusedAt: Date?
+    /// Desktop keeps `turnWrapUp` from the end of a turn until the next message is sent.
+    var hasTurnWrapUp = false
 }
 
 enum ClaudeDesktopSessionParser {
@@ -20,11 +24,13 @@ enum ClaudeDesktopSessionParser {
 
         return ClaudeDesktopSessionRecord(
             cliSessionID: cliSessionID,
+            sessionID: nonEmptyString(object["sessionId"]),
             title: nonEmptyString(object["title"]).flatMap(ClaudeCodeTranscriptParser.normalizedTitle(_:)),
             cwd: nonEmptyString(object["cwd"]),
             isArchived: (object["isArchived"] as? Bool) == true,
             lastActivityAt: date(fromMilliseconds: object["lastActivityAt"]),
-            lastFocusedAt: date(fromMilliseconds: object["lastFocusedAt"])
+            lastFocusedAt: date(fromMilliseconds: object["lastFocusedAt"]),
+            hasTurnWrapUp: object["turnWrapUp"] is [String: Any]
         )
     }
 

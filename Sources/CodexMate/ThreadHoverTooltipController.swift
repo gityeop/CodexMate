@@ -289,6 +289,12 @@ private final class ThreadHoverTooltipDetailView: NSView {
                 border: NSColor.systemRed.withAlphaComponent(0.24),
                 text: NSColor.systemRed
             )
+        case .followUpDecision:
+            return (
+                background: NSColor.systemBlue.withAlphaComponent(0.12),
+                border: NSColor.systemBlue.withAlphaComponent(0.24),
+                text: NSColor.systemBlue
+            )
         }
     }
 }
