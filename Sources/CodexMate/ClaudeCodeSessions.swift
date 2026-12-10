@@ -27,6 +27,8 @@ struct ClaudeCodeSession: Equatable, Sendable {
     var transcriptPath: String? = nil
     /// When Claude Desktop last brought this session on screen.
     var lastFocusedAt: Date? = nil
+    /// The finished turn left a Claude Desktop next-step card with choices that is still open.
+    var hasFollowUpDecision = false
 
     var projectDisplayName: String? {
         guard let projectPath else {
@@ -77,6 +79,11 @@ struct ClaudeCodeTranscriptSummary: Equatable, Sendable {
     /// the bookkeeping entries Claude Code appends when a session is merely reopened.
     var lastConversationAt: Date?
     var pendingToolName: String?
+    /// The newest Claude Desktop next-step card that offers a choice (`ask` or `actions`).
+    /// Stays nil when the newest card is only a recap.
+    var wrapUpToolUseID: String?
+    /// Whether the read window reached any next-step card, with or without choices.
+    var foundWrapUp = false
 
     var title: String? {
         customTitle ?? summaryTitle ?? firstPrompt
@@ -94,6 +101,8 @@ enum ClaudeCodeTranscriptParser {
     private static let interruptionMarker = "[Request interrupted by user"
     /// Tools whose call stays open until the user answers in Claude Code.
     static let userInputToolNames: Set<String> = ["AskUserQuestion", "ExitPlanMode"]
+    /// Claude Desktop's next-step card. Its result returns at once, so the turn still ends.
+    static let wrapUpToolName = "mcp__ccd_turn__wrap_up"
 
     static func summarize(headLines: [Substring], tailLines: [Substring]) -> ClaudeCodeTranscriptSummary {
         var summary = ClaudeCodeTranscriptSummary()
@@ -122,15 +131,23 @@ enum ClaudeCodeTranscriptParser {
         var latestContextFound = false
         var tailCustomTitleFound = false
         var tailSummaryTitleFound = false
+        var wrapUpFound = false
         for line in tailLines.reversed() {
             let needsContext = !latestContextFound || summary.phase == .unknown || summary.lastConversationAt == nil
             let carriesTitle = mayCarryTitle(line)
             let carriesLastPrompt = summary.lastPrompt == nil && line.contains("\"last-prompt\"")
-            guard needsContext || carriesTitle || carriesLastPrompt else {
+            let carriesWrapUp = !wrapUpFound && line.contains(wrapUpToolName)
+            guard needsContext || carriesTitle || carriesLastPrompt || carriesWrapUp else {
                 continue
             }
             guard let record = jsonObject(from: line) else {
                 continue
+            }
+
+            if carriesWrapUp, let wrapUp = wrapUpToolUse(in: record) {
+                wrapUpFound = true
+                summary.foundWrapUp = true
+                summary.wrapUpToolUseID = wrapUp.offersChoice ? wrapUp.id : nil
             }
 
             if carriesLastPrompt,
@@ -371,6 +388,24 @@ enum ClaudeCodeTranscriptParser {
         }
     }
 
+    private static func wrapUpToolUse(in record: [String: Any]) -> (id: String, offersChoice: Bool)? {
+        guard (record["type"] as? String) == "assistant",
+              (record["isSidechain"] as? Bool) != true else {
+            return nil
+        }
+
+        let blocks = (record["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+        guard let block = blocks.last(where: {
+            ($0["type"] as? String) == "tool_use" && ($0["name"] as? String) == wrapUpToolName
+        }), let id = nonEmptyString(block["id"]) else {
+            return nil
+        }
+
+        let input = block["input"] as? [String: Any] ?? [:]
+        let hasActions = !((input["actions"] as? [Any]) ?? []).isEmpty
+        return (id, hasActions || nonEmptyString(input["ask"]) != nil)
+    }
+
     private static func userInputToolName(in record: [String: Any]) -> String? {
         let blocks = (record["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
         return blocks
@@ -445,26 +480,36 @@ actor ClaudeCodeSessionService {
         let modifiedAt: Date
         let size: Int
         let summary: ClaudeCodeTranscriptSummary
+        let searchedForWrapUp: Bool
     }
 
     private let projectsDirectoryURLProvider: @Sendable () -> URL
     private let configuration: Configuration
     private var cache: [String: CachedTranscript] = [:]
     private var desktopSessionStore: ClaudeDesktopSessionStore
+    private var dismissedTurnReceiptsStore: ClaudeDesktopDismissedTurnReceiptsStore
 
     init(
         projectsDirectoryURLProvider: @escaping @Sendable () -> URL = { ClaudeCodePaths.projectsDirectoryURL() },
         desktopSessionsDirectoryURL: URL = ClaudeDesktopSessionStore.defaultDirectoryURL(),
+        desktopLocalStorageDirectoryURL: URL = ClaudeDesktopDismissedTurnReceiptsStore.defaultDirectoryURL(),
         configuration: Configuration = Configuration()
     ) {
         self.projectsDirectoryURLProvider = projectsDirectoryURLProvider
         self.desktopSessionStore = ClaudeDesktopSessionStore(directoryURL: desktopSessionsDirectoryURL)
+        self.dismissedTurnReceiptsStore = ClaudeDesktopDismissedTurnReceiptsStore(
+            directoryURL: desktopLocalStorageDirectoryURL
+        )
         self.configuration = configuration
     }
 
     func recentSessions(now: Date = Date()) -> [ClaudeCodeSession] {
         let files = recentTranscriptFiles(now: now)
         let desktopRecords = desktopSessionStore.recordsByCLISessionID()
+        // Only read Local Storage when some session could still show a card.
+        let dismissedTurnReceipts = desktopRecords.values.contains(where: \.hasTurnWrapUp)
+            ? dismissedTurnReceiptsStore.receipts()
+            : nil
         var sessions: [ClaudeCodeSession] = []
         var livePaths: Set<String> = []
 
@@ -476,7 +521,8 @@ actor ClaudeCodeSessionService {
                 continue
             }
 
-            let summary = transcriptSummary(for: file)
+            // Claude Desktop's card can sit behind large transcript entries; look further back for it.
+            let summary = transcriptSummary(for: file, needsWrapUp: desktopRecord?.hasTurnWrapUp == true)
             sessions.append(
                 Self.session(
                     sessionID: file.sessionID,
@@ -484,6 +530,7 @@ actor ClaudeCodeSessionService {
                     modifiedAt: file.modifiedAt,
                     summary: summary,
                     desktopRecord: desktopRecord,
+                    dismissedTurnReceipts: dismissedTurnReceipts,
                     now: now,
                     policy: configuration.statusPolicy
                 )
@@ -513,6 +560,7 @@ actor ClaudeCodeSessionService {
         modifiedAt: Date,
         summary: ClaudeCodeTranscriptSummary,
         desktopRecord: ClaudeDesktopSessionRecord?,
+        dismissedTurnReceipts: ClaudeDesktopDismissedTurnReceipts? = nil,
         now: Date,
         policy: ClaudeCodeTranscriptParser.StatusPolicy = ClaudeCodeTranscriptParser.StatusPolicy()
     ) -> ClaudeCodeSession {
@@ -552,8 +600,31 @@ actor ClaudeCodeSessionService {
             preview: summary.lastPrompt ?? summary.firstPrompt,
             finishedAt: finishedAt,
             transcriptPath: transcriptPath,
-            lastFocusedAt: desktopRecord?.lastFocusedAt
+            lastFocusedAt: desktopRecord?.lastFocusedAt,
+            hasFollowUpDecision: status == .idle && hasOpenFollowUpCard(
+                summary: summary,
+                desktopRecord: desktopRecord,
+                dismissedTurnReceipts: dismissedTurnReceipts
+            )
         )
+    }
+
+    /// Claude Desktop shows the card while `turnWrapUp` is set and the user has not closed it
+    /// with X. When Local Storage cannot be read the card's state is unknown, so the session stays finished.
+    static func hasOpenFollowUpCard(
+        summary: ClaudeCodeTranscriptSummary,
+        desktopRecord: ClaudeDesktopSessionRecord?,
+        dismissedTurnReceipts: ClaudeDesktopDismissedTurnReceipts?
+    ) -> Bool {
+        guard let desktopRecord,
+              desktopRecord.hasTurnWrapUp,
+              let desktopSessionID = desktopRecord.sessionID,
+              let toolUseID = summary.wrapUpToolUseID,
+              let dismissedTurnReceipts else {
+            return false
+        }
+
+        return !dismissedTurnReceipts.contains(sessionID: desktopSessionID, toolUseID: toolUseID)
     }
 
     /// When the conversation last moved. Reopening a session appends bookkeeping entries and
@@ -620,23 +691,25 @@ actor ClaudeCodeSessionService {
         return Array(filesBySessionID.values)
     }
 
-    private func transcriptSummary(for file: TranscriptFile) -> ClaudeCodeTranscriptSummary {
+    private func transcriptSummary(for file: TranscriptFile, needsWrapUp: Bool) -> ClaudeCodeTranscriptSummary {
         if let cached = cache[file.url.path],
            cached.modifiedAt == file.modifiedAt,
-           cached.size == file.size {
+           cached.size == file.size,
+           cached.searchedForWrapUp || !needsWrapUp {
             return cached.summary
         }
 
-        let summary = readSummary(of: file)
+        let summary = readSummary(of: file, needsWrapUp: needsWrapUp)
         cache[file.url.path] = CachedTranscript(
             modifiedAt: file.modifiedAt,
             size: file.size,
-            summary: summary
+            summary: summary,
+            searchedForWrapUp: needsWrapUp
         )
         return summary
     }
 
-    private func readSummary(of file: TranscriptFile) -> ClaudeCodeTranscriptSummary {
+    private func readSummary(of file: TranscriptFile, needsWrapUp: Bool) -> ClaudeCodeTranscriptSummary {
         guard let handle = try? FileHandle(forReadingFrom: file.url) else {
             return ClaudeCodeTranscriptSummary()
         }
@@ -662,7 +735,7 @@ actor ClaudeCodeSessionService {
             )
             summary = ClaudeCodeTranscriptParser.summarize(headLines: headLines, tailLines: tailLines)
             // A single huge tool result can fill the whole window; retry with a larger one.
-            if summary.phase != .unknown || offset == 0 {
+            if offset == 0 || (summary.phase != .unknown && (!needsWrapUp || summary.foundWrapUp)) {
                 break
             }
         }
