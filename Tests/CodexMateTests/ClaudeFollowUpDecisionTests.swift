@@ -150,7 +150,19 @@ final class ClaudeDesktopDismissedTurnReceiptsTests: XCTestCase {
         )
 
         try write(LevelDBFixture.log([(sequence: 4, key: key, value: nil)]), to: "000011.log")
-        XCTAssertNil(store.receipts(), "A newer delete in the log wins over the table")
+        XCTAssertEqual(
+            store.receipts(),
+            ClaudeDesktopDismissedTurnReceipts(toolUseIDsBySessionID: [:]),
+            "A newer delete in the log wins over the table and leaves no closed cards"
+        )
+    }
+
+    func testReadableStoreWithoutTheKeyMeansNoClosedCards() throws {
+        let otherKey = Data("_https://claude.ai".utf8) + Data([0, 1]) + Data("epitaxy.other".utf8)
+        try write(LevelDBFixture.log([(sequence: 1, key: otherKey, value: LevelDBFixture.latin1Value("{}"))]), to: "000004.log")
+
+        var store = ClaudeDesktopDismissedTurnReceiptsStore(directoryURL: rootURL)
+        XCTAssertEqual(store.receipts(), ClaudeDesktopDismissedTurnReceipts(toolUseIDsBySessionID: [:]))
     }
 
     func testMissingDirectoryKeyOrDamagedDataIsUnknown() throws {
@@ -233,7 +245,9 @@ final class ClaudeFollowUpDecisionTests: XCTestCase {
         XCTAssertEqual(open.status, .idle)
 
         XCTAssertFalse(session(receipts: closed).hasFollowUpDecision, "Closed with X")
-        XCTAssertFalse(session(receipts: nil).hasFollowUpDecision, "Local Storage unreadable or key missing")
+        XCTAssertFalse(session(receipts: nil).hasFollowUpDecision, "Local Storage unreadable")
+        let noneClosed = ClaudeDesktopDismissedTurnReceipts(toolUseIDsBySessionID: [:])
+        XCTAssertTrue(session(receipts: noneClosed).hasFollowUpDecision, "No card was ever closed")
         XCTAssertFalse(session(hasTurnWrapUp: false, receipts: other).hasFollowUpDecision, "Answered with a button")
         XCTAssertFalse(session(wrapUpToolUseID: nil, receipts: other).hasFollowUpDecision, "Recap only")
         XCTAssertFalse(session(receipts: other, phase: .working).hasFollowUpDecision, "Turn still running")
@@ -361,5 +375,29 @@ final class ClaudeFollowUpDecisionServiceTests: XCTestCase {
 
         XCTAssertEqual(followUpByID, ["open-cli": true, "closed-cli": false])
         XCTAssertTrue(sessions.allSatisfy { $0.status == .idle })
+
+        // A user who never closed a card has no receipts key, but Local Storage still reads.
+        let freshStorageURL = rootURL.appendingPathComponent("fresh-leveldb", isDirectory: true)
+        try FileManager.default.createDirectory(at: freshStorageURL, withIntermediateDirectories: true)
+        let otherKey = Data("_https://claude.ai".utf8) + Data([0, 1]) + Data("epitaxy.other".utf8)
+        try LevelDBFixture.log([(sequence: 1, key: otherKey, value: LevelDBFixture.latin1Value("{}"))])
+            .write(to: freshStorageURL.appendingPathComponent("000003.log"))
+        let freshService = ClaudeCodeSessionService(
+            projectsDirectoryURLProvider: { projectsURL },
+            desktopSessionsDirectoryURL: rootURL.appendingPathComponent("desktop", isDirectory: true),
+            desktopLocalStorageDirectoryURL: freshStorageURL,
+            configuration: configuration
+        )
+        let freshSessions = await freshService.recentSessions(now: now)
+        XCTAssertTrue(freshSessions.allSatisfy(\.hasFollowUpDecision))
+
+        let unreadableService = ClaudeCodeSessionService(
+            projectsDirectoryURLProvider: { projectsURL },
+            desktopSessionsDirectoryURL: rootURL.appendingPathComponent("desktop", isDirectory: true),
+            desktopLocalStorageDirectoryURL: rootURL.appendingPathComponent("missing-leveldb", isDirectory: true),
+            configuration: configuration
+        )
+        let unreadableSessions = await unreadableService.recentSessions(now: now)
+        XCTAssertFalse(unreadableSessions.contains(where: \.hasFollowUpDecision))
     }
 }

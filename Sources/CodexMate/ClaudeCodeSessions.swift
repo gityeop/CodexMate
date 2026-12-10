@@ -610,7 +610,7 @@ actor ClaudeCodeSessionService {
     }
 
     /// Claude Desktop shows the card while `turnWrapUp` is set and the user has not closed it
-    /// with X. Without readable receipts the card's state is unknown, so the session stays finished.
+    /// with X. When Local Storage cannot be read the card's state is unknown, so the session stays finished.
     static func hasOpenFollowUpCard(
         summary: ClaudeCodeTranscriptSummary,
         desktopRecord: ClaudeDesktopSessionRecord?,

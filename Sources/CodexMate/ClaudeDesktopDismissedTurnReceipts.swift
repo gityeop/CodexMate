@@ -26,7 +26,7 @@ struct ClaudeDesktopDismissedTurnReceipts: Equatable, Sendable {
 }
 
 /// Reads `epitaxy.dismissedTurnReceipts` from Claude Desktop's renderer Local Storage.
-/// Private app data, last checked against Claude Desktop 18.57950.2; nil means "unknown" and callers keep the old behavior.
+/// Private app data, last checked against Claude Desktop 18.57950.2; nil means the store could not be read.
 struct ClaudeDesktopDismissedTurnReceiptsStore {
     static let storageKey = Data("_https://claude.ai".utf8) + Data([0x00, 0x01]) + Data("epitaxy.dismissedTurnReceipts".utf8)
 
@@ -77,11 +77,14 @@ struct ClaudeDesktopDismissedTurnReceiptsStore {
         }
 
         var latest: LevelDBReader.Entry?
+        var readAnyFile = false
         for url in files {
             guard let data = try? Data(contentsOf: url) else {
                 continue
             }
-            let entry = url.pathExtension == "log"
+            let isLog = url.pathExtension == "log"
+            readAnyFile = readAnyFile || (isLog ? LevelDBReader.isReadableLog(data) : LevelDBReader.isReadableTable(data))
+            let entry = isLog
                 ? LevelDBReader.latestLogEntry(in: data, userKey: Self.storageKey)
                 : LevelDBReader.latestTableEntry(in: data, userKey: Self.storageKey)
             if let entry, entry.sequence >= (latest?.sequence ?? 0) {
@@ -89,9 +92,16 @@ struct ClaudeDesktopDismissedTurnReceiptsStore {
             }
         }
 
-        let receipts = latest?.value
-            .flatMap(Self.localStorageString(from:))
-            .flatMap(ClaudeDesktopDismissedTurnReceipts.parse(_:))
+        let receipts: ClaudeDesktopDismissedTurnReceipts?
+        if !readAnyFile {
+            receipts = nil
+        } else if let value = latest?.value {
+            // A value that is there but cannot be decoded leaves the closed cards unknown.
+            receipts = Self.localStorageString(from: value).flatMap(ClaudeDesktopDismissedTurnReceipts.parse(_:))
+        } else {
+            // The store is readable and the user has not closed any card (or Desktop cleared them).
+            receipts = ClaudeDesktopDismissedTurnReceipts(toolUseIDsBySessionID: [:])
+        }
         cachedSignatures = signatures
         cachedReceipts = receipts
         return receipts
@@ -125,6 +135,14 @@ enum LevelDBReader {
     }
 
     // MARK: Write-ahead log
+
+    static func isReadableLog(_ data: Data) -> Bool {
+        !logRecords(in: data).isEmpty
+    }
+
+    static func isReadableTable(_ data: Data) -> Bool {
+        data.count >= 48 && readUInt64LE(data, at: data.endIndex - 8) == 0xdb4775248b80fb57
+    }
 
     static func latestLogEntry(in data: Data, userKey: Data) -> Entry? {
         var latest: Entry?
